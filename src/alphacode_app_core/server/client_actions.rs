@@ -1165,6 +1165,68 @@ pub(super) async fn handle_stdin_response(
     let _ = client_event_tx.send(ServerEvent::Done { id });
 }
 
+/// Toggle remote tool approval for this connection's agent.
+///
+/// When `enabled`, a fresh forwarding channel is installed on the agent:
+/// tool-approval requests flow through a forwarder task that emits
+/// `ToolApprovalRequest` events to this client and parks decision senders
+/// in `approval_responses` until `ToolApprovalResponse` arrives. Disabling
+/// (or a client disconnect dropping the channel) restores auto-run.
+pub(super) async fn handle_set_tool_approval(
+    id: u64,
+    enabled: bool,
+    agent: &Arc<Mutex<Agent>>,
+    approval_responses: &Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+) {
+    if enabled {
+        let (approval_req_tx, mut approval_req_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::tool::ToolApprovalInputRequest>();
+        {
+            let mut agent_guard = agent.lock().await;
+            agent_guard.set_tool_approval_request_tx(Some(approval_req_tx));
+        }
+        let client_event_tx = client_event_tx.clone();
+        let approval_responses = approval_responses.clone();
+        tokio::spawn(async move {
+            while let Some(req) = approval_req_rx.recv().await {
+                let request_id = req.request_id.clone();
+                approval_responses
+                    .lock()
+                    .await
+                    .insert(request_id.clone(), req.response_tx);
+                let _ = client_event_tx.send(ServerEvent::ToolApprovalRequest {
+                    request_id,
+                    session_id: req.session_id,
+                    tool_call_id: req.tool_call_id,
+                    tool_name: req.tool_name,
+                    description: req.description,
+                });
+            }
+        });
+    } else {
+        let mut agent_guard = agent.lock().await;
+        agent_guard.set_tool_approval_request_tx(None);
+        drop(agent_guard);
+        // Drop parked decisions: their agent-side waits fail closed (deny).
+        approval_responses.lock().await.clear();
+    }
+    let _ = client_event_tx.send(ServerEvent::Done { id });
+}
+
+pub(super) async fn handle_tool_approval_response(
+    id: u64,
+    request_id: String,
+    allow: bool,
+    approval_responses: &Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+) {
+    if let Some(tx) = approval_responses.lock().await.remove(&request_id) {
+        let _ = tx.send(allow);
+    }
+    let _ = client_event_tx.send(ServerEvent::Done { id });
+}
+
 pub(super) struct AgentTaskContext<'a> {
     pub(super) client_event_tx: &'a mpsc::UnboundedSender<ServerEvent>,
     pub(super) swarm_members: &'a Arc<RwLock<HashMap<String, SwarmMember>>>,

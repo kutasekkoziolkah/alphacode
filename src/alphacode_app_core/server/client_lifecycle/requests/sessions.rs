@@ -912,6 +912,32 @@ pub(super) async fn dispatch(
             .await;
         }
 
+        Request::SetToolApproval { id, enabled } => {
+            handle_set_tool_approval(
+                id,
+                enabled,
+                &(*ctx.agent),
+                ctx.approval_responses,
+                ctx.client_event_tx,
+            )
+            .await;
+        }
+
+        Request::ToolApprovalResponse {
+            id,
+            request_id,
+            allow,
+        } => {
+            handle_tool_approval_response(
+                id,
+                request_id,
+                allow,
+                ctx.approval_responses,
+                ctx.client_event_tx,
+            )
+            .await;
+        }
+
         Request::AgentTask { id, task, .. } => {
             handle_agent_task(
                 id,

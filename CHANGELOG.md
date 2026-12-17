@@ -1473,6 +1473,15 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ## [Unreleased]
 
+### Added
+
+- ACP: remote tool approval. ACP sessions now opt into client-gated tool
+  execution (`set_tool_approval`): every non-read-only tool call raises a
+  `session/request_permission` request to the ACP client and waits for its
+  decision before running. Denials, cancels, timeouts, and non-responsive
+  clients fail closed. New wire protocol messages: `set_tool_approval`,
+  `tool_approval_response`, and the `tool_approval_request` server event.
+
 ## [1.1.26]
 
 

@@ -3,6 +3,43 @@ use crate::alphacode_tool_core::ToolExecutionClass;
 use crate::alphacode_tool_types::ToolOutput;
 use crate::{terminal_eprintln as eprintln, terminal_print as print, terminal_println as println};
 
+/// How long the turn loop waits for a remote tool-approval decision before
+/// denying the call. Fail-closed: a client that never answers (or vanishes)
+/// cannot leave tools blocked forever.
+const TOOL_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Ask the connected client (opted in via `set_tool_approval`) whether one
+/// tool call may run. Returns true only when the client explicitly allowed
+/// it; a missing forwarder, a dropped response, or a timeout all deny.
+async fn request_tool_approval(
+    tx: &tokio::sync::mpsc::UnboundedSender<crate::tool::ToolApprovalInputRequest>,
+    session_id: &str,
+    tc: &crate::alphacode_message_types::ToolCall,
+) -> bool {
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let request = crate::tool::ToolApprovalInputRequest {
+        request_id: crate::alphacode_core::id::new_id("approval"),
+        session_id: session_id.to_string(),
+        tool_call_id: tc.id.clone(),
+        tool_name: tc.name.clone(),
+        description: tool_approval_description(&tc.name, &tc.input),
+        response_tx,
+    };
+    if tx.send(request).is_err() {
+        return false;
+    }
+    match tokio::time::timeout(TOOL_APPROVAL_TIMEOUT, response_rx).await {
+        Ok(Ok(allow)) => allow,
+        Ok(Err(_)) | Err(_) => false,
+    }
+}
+
+fn tool_approval_description(tool_name: &str, input: &serde_json::Value) -> String {
+    let summary = serde_json::to_string(input).unwrap_or_default();
+    let summary: String = summary.chars().take(300).collect();
+    format!("Run tool '{tool_name}' with input: {summary}")
+}
+
 /// One spawned parallel tool execution: its original position in the batch,
 /// the call itself, and the handle whose result carries execution timing.
 type SpawnedToolCall = (
@@ -1345,6 +1382,35 @@ impl Agent {
         {
             self.budget_enforcer.invalidate_completed_reads();
         }
+
+        // Remote approval gate: when the connected client opted in via
+        // `set_tool_approval`, every non-read-only tool call waits for its
+        // decision before executing. Read-only calls (and the parallel
+        // read-only path) skip the gate entirely.
+        if let Some(approval_tx) = self.tool_approval_request_tx.clone()
+            && self.registry.execution_class_ref(&tc.name, &tc.input).await
+                != ToolExecutionClass::ReadOnly
+        {
+            let approved =
+                request_tool_approval(&approval_tx, &self.session.id, tc).await;
+            if !approved {
+                return self
+                    .record_tool_result(ToolResultRecording {
+                        tc,
+                        result: Err(anyhow::anyhow!(
+                            "Tool '{}' was denied by the user via the connected ACP client (session/request_permission). Do not retry the same call; ask the user what they would prefer instead.",
+                            tc.name
+                        )),
+                        message_id,
+                        print_output,
+                        trace,
+                        tool_results_dirty,
+                        tool_elapsed: Duration::ZERO,
+                    })
+                    .await;
+            }
+        }
+
         let result = self.registry.execute(&tc.name, tc.input.clone(), ctx).await;
         crate::telemetry::record_tool_call();
         self.unlock_tools_if_needed(&tc.name);

@@ -20,6 +20,11 @@ const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 const JSONRPC_SERVER_ERROR: i64 = -32000;
 
+/// How long the bridge waits for the ACP client to answer an agent-originated
+/// request (`session/request_permission`). Must stay below the daemon-side
+/// approval timeout (600s) so the client's deny reaches the daemon first.
+const CLIENT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(540);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AcpProfile {
     Standard,
@@ -54,6 +59,9 @@ struct JsonRpcMessage {
     id: Option<Value>,
     method: Option<String>,
     params: Value,
+    /// The full decoded message. Client *responses* carry `result`/`error`
+    /// instead of `params`, so responders need the raw value.
+    raw: Value,
 }
 
 impl JsonRpcMessage {
@@ -79,7 +87,16 @@ impl JsonRpcMessage {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             params: object.get("params").cloned().unwrap_or(Value::Null),
+            raw: value,
         })
+    }
+}
+
+/// Map a JSON-RPC id to the key used in the pending-request table.
+fn id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -138,6 +155,11 @@ impl DaemonSession {
 struct AcpRuntime {
     stdout: Arc<Mutex<tokio::io::Stdout>>,
     sessions: Arc<Mutex<HashMap<String, Arc<DaemonSession>>>>,
+    /// Pending agent→client JSON-RPC requests, keyed by request id. The
+    /// stdin loop resolves them when the client answers.
+    pending_client_requests:
+        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>,
+    next_client_request_id: Arc<AtomicU64>,
     profile: AcpProfile,
     provider_choice: ProviderChoice,
     model: Option<String>,
@@ -154,6 +176,8 @@ impl AcpRuntime {
         Self {
             stdout: Arc::new(Mutex::new(tokio::io::stdout())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            pending_client_requests: Arc::new(Mutex::new(HashMap::new())),
+            next_client_request_id: Arc::new(AtomicU64::new(1)),
             profile,
             provider_choice,
             model,
@@ -195,13 +219,9 @@ impl AcpRuntime {
 
     async fn handle_message(&self, message: JsonRpcMessage) -> Result<()> {
         let Some(method) = message.method.as_deref() else {
-            if let Some(id) = message.id {
-                self.write_error_value(
-                    id,
-                    JSONRPC_INVALID_REQUEST,
-                    "JSON-RPC request missing method".to_string(),
-                )
-                .await?;
+            // A response to one of our outbound requests (agent→client).
+            if let Some(id) = message.id.clone() {
+                self.resolve_client_request(id, &message).await?;
             }
             return Ok(());
         };
@@ -490,12 +510,14 @@ impl AcpRuntime {
             ServerEvent::History { session_id, .. } => session_id,
             other => anyhow::bail!("expected history after session creation, got {other:?}"),
         };
-        Ok(DaemonSession::new(
+        let session = DaemonSession::new(
             session_id,
             session.reader.into_inner().into_inner(),
             session.writer.into_inner(),
             session.next_request_id.load(Ordering::Relaxed),
-        ))
+        );
+        enable_tool_approval(&session).await?;
+        Ok(session)
     }
 
     async fn attach_existing_session(
@@ -634,6 +656,32 @@ impl AcpRuntime {
                         .await?;
                     return Ok(());
                 }
+                ServerEvent::ToolApprovalRequest {
+                    request_id,
+                    tool_call_id,
+                    tool_name,
+                    description,
+                    ..
+                } => {
+                    // The daemon turn is blocked on this decision; ask the
+                    // ACP client and relay the answer back over the socket.
+                    let allow = self
+                        .request_tool_permission(
+                            &session.session_id,
+                            &tool_call_id,
+                            &tool_name,
+                            &description,
+                        )
+                        .await;
+                    let response_id = session.next_id();
+                    let _ = session
+                        .send(&Request::ToolApprovalResponse {
+                            id: response_id,
+                            request_id,
+                            allow,
+                        })
+                        .await;
+                }
                 other => {
                     for update in mapper.map_event(other) {
                         self.write_notification(
@@ -685,6 +733,100 @@ impl AcpRuntime {
         .await
     }
 
+    /// Resolve a pending agent→client request when the client answers it.
+    /// Unknown ids are ignored (stale or duplicate responses).
+    async fn resolve_client_request(&self, id: Value, message: &JsonRpcMessage) -> Result<()> {
+        let sender = self.pending_client_requests.lock().await.remove(&id_key(&id));
+        if let Some(sender) = sender {
+            let _ = sender.send(message.raw.clone());
+        }
+        Ok(())
+    }
+
+    /// Send a JSON-RPC request to the ACP client and wait for its answer.
+    /// Returns the `result` payload, or an error on JSON-RPC error, timeout,
+    /// or a vanished responder.
+    async fn send_client_request(&self, method: &str, params: Value) -> Result<Value> {
+        let n = self.next_client_request_id.fetch_add(1, Ordering::Relaxed);
+        let id = Value::String(format!("acp-{n}"));
+        let key = id_key(&id);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.pending_client_requests.lock().await.insert(key.clone(), sender);
+
+        if let Err(err) = self
+            .write_value(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await
+        {
+            self.pending_client_requests.lock().await.remove(&key);
+            return Err(err);
+        }
+
+        let response = match tokio::time::timeout(CLIENT_REQUEST_TIMEOUT, receiver).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => {
+                anyhow::bail!("client request '{method}' response channel dropped")
+            }
+            Err(_) => {
+                self.pending_client_requests.lock().await.remove(&key);
+                anyhow::bail!("client request '{method}' timed out after {:?}", CLIENT_REQUEST_TIMEOUT);
+            }
+        };
+        if let Some(error) = response.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            anyhow::bail!("client request '{method}' failed: {message}");
+        }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Ask the ACP client to approve one pending tool call
+    /// (`session/request_permission`). Fails closed: any error, timeout, or
+    /// unsupported-client response denies the call.
+    async fn request_tool_permission(
+        &self,
+        acp_session_id: &str,
+        tool_call_id: &str,
+        tool_name: &str,
+        description: &str,
+    ) -> bool {
+        let params = json!({
+            "sessionId": acp_session_id,
+            "toolCall": {
+                "toolCallId": tool_call_id,
+                "title": tool_title(tool_name),
+                "kind": tool_kind(tool_name),
+                "status": "pending",
+                "content": [{
+                    "type": "content",
+                    "content": { "type": "text", "text": description },
+                }],
+            },
+            "options": [
+                { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" },
+            ],
+        });
+        match self
+            .send_client_request("session/request_permission", params)
+            .await
+        {
+            Ok(result) => permission_response_allows(&result),
+            Err(err) => {
+                crate::logging::error(&format!(
+                    "[acp] session/request_permission for tool '{tool_name}' failed, denying: {err:#}"
+                ));
+                false
+            }
+        }
+    }
+
     async fn write_alphacode_extension_event(
         &self,
         session_id: &str,
@@ -727,6 +869,32 @@ async fn wait_for_done(session: &DaemonSession, request_id: u64) -> Result<()> {
             _ => {}
         }
     }
+}
+
+/// Ask the daemon to gate this connection's tool calls on client
+/// approval. Best-effort: if the running daemon predates the
+/// `set_tool_approval` request, the failure is logged and the session
+/// continues with auto-run behavior.
+async fn enable_tool_approval(session: &DaemonSession) -> Result<()> {
+    let id = session.next_id();
+    if let Err(err) = session
+        .send(&Request::SetToolApproval {
+            id,
+            enabled: true,
+        })
+        .await
+    {
+        crate::logging::error(&format!("[acp] failed to enable tool approval: {err:#}"));
+        return Ok(());
+    }
+    // Consume the daemon's Done/Error for this request. If the daemon
+    // rejects the request (older protocol), log and continue ungated.
+    if let Err(err) = wait_for_done(session, id).await {
+        crate::logging::error(&format!(
+            "[acp] tool approval setup rejected by daemon, continuing without gating: {err:#}"
+        ));
+    }
+    Ok(())
 }
 
 async fn request_history(session: &DaemonSession) -> Result<ServerEvent> {
@@ -889,6 +1057,25 @@ fn parse_json_object(input: &str) -> Option<Value> {
     Some(value)
 }
 
+/// Map a `session/request_permission` result to allow/deny.
+///
+/// ACP outcomes: `{"outcome":"selected","optionId":...}` or
+/// `{"outcome":"cancelled"}`. Option ids starting with `allow` permit the
+/// call; everything else (reject, cancel, malformed) denies it.
+fn permission_response_allows(result: &Value) -> bool {
+    if result
+        .pointer("/outcome/outcome")
+        .and_then(Value::as_str)
+        != Some("selected")
+    {
+        return false;
+    }
+    result
+        .pointer("/outcome/optionId")
+        .and_then(Value::as_str)
+        .is_some_and(|option_id| option_id.starts_with("allow"))
+}
+
 fn initialize_result(params: &Value, profile: AcpProfile) -> Value {
     // We only speak exactly ACP_PROTOCOL_VERSION; the response pins to our
     // version regardless of the `protocolVersion` the client requested.
@@ -919,7 +1106,8 @@ fn initialize_result(params: &Value, profile: AcpProfile) -> Value {
             json!({
                 "alphacode": {
                     "profile": profile.as_str(),
-                    "extensions": ["raw_server_event"]
+                    "extensions": ["raw_server_event"],
+                    "request_permissions": true,
                 }
             }),
         );
@@ -1195,5 +1383,69 @@ mod tests {
         let absolute = std::env::temp_dir();
         let params = json!({"cwd": absolute.to_string_lossy()});
         assert_eq!(cwd_from_params(&params).unwrap(), absolute);
+    }
+
+    #[test]
+    fn permission_response_maps_selected_allow_option_to_allow() {
+        let allow = json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}});
+        assert!(permission_response_allows(&allow));
+        let allow_always =
+            json!({"outcome": {"outcome": "selected", "optionId": "allow_always"}});
+        assert!(permission_response_allows(&allow_always));
+    }
+
+    #[test]
+    fn permission_response_denies_rejects_cancels_and_malformed() {
+        let reject = json!({"outcome": {"outcome": "selected", "optionId": "reject_once"}});
+        assert!(!permission_response_allows(&reject));
+        let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+        assert!(!permission_response_allows(&cancelled));
+        assert!(!permission_response_allows(&json!({})));
+        assert!(!permission_response_allows(&json!({"outcome": {"outcome": "selected"}})));
+    }
+
+    #[test]
+    fn approval_protocol_messages_roundtrip() {
+        let request = Request::SetToolApproval {
+            id: 7,
+            enabled: true,
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains("\"type\":\"set_tool_approval\""));
+        assert_eq!(request.id(), 7);
+
+        let response = Request::ToolApprovalResponse {
+            id: 8,
+            request_id: "approval-1".to_string(),
+            allow: false,
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(json.contains("\"type\":\"tool_approval_response\""));
+        assert!(json.contains("\"allow\":false"));
+        assert_eq!(response.id(), 8);
+
+        let event = ServerEvent::ToolApprovalRequest {
+            request_id: "approval-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_call_id: "t1".to_string(),
+            tool_name: "bash".to_string(),
+            description: "Run tool 'bash'".to_string(),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"type\":\"tool_approval_request\""));
+    }
+
+    #[test]
+    fn json_rpc_response_messages_keep_raw_payload() {
+        let message = JsonRpcMessage::parse(
+            r#"{"jsonrpc":"2.0","id":"acp-1","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}"#,
+        )
+        .unwrap();
+        assert!(message.method.is_none());
+        assert_eq!(
+            message.raw["result"]["outcome"]["optionId"],
+            json!("allow_once")
+        );
+        assert!(permission_response_allows(&message.raw["result"]));
     }
 }

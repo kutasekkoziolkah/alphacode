@@ -438,6 +438,26 @@ pub enum Request {
         input: String,
     },
 
+    /// Opt this connection's session into remote tool approval.
+    ///
+    /// When enabled, every non-read-only tool call on this connection emits
+    /// [`ServerEvent::ToolApprovalRequest`](ServerEvent::ToolApprovalRequest)
+    /// and waits for the matching
+    /// [`Request::ToolApprovalResponse`](Request::ToolApprovalResponse).
+    /// Disabled by default, so existing clients keep auto-running tools.
+    #[serde(rename = "set_tool_approval")]
+    SetToolApproval { id: u64, enabled: bool },
+
+    /// Client's decision on a pending tool approval request
+    #[serde(rename = "tool_approval_response")]
+    ToolApprovalResponse {
+        id: u64,
+        /// Matches the request_id from ToolApprovalRequest
+        request_id: String,
+        /// true = allow the tool call, false = deny it
+        allow: bool,
+    },
+
     // === Agent-to-agent communication ===
     /// Register as an external agent
     #[serde(rename = "agent_register")]
@@ -1566,6 +1586,27 @@ pub enum ServerEvent {
         is_password: bool,
         /// Tool call ID this is associated with
         tool_call_id: String,
+    },
+
+    /// A non-read-only tool call is waiting for the client's approval.
+    ///
+    /// Emitted only when the connection opted in via
+    /// [`Request::SetToolApproval`](Request::SetToolApproval). The client
+    /// answers with [`Request::ToolApprovalResponse`](Request::ToolApprovalResponse);
+    /// clients that never respond fall back to the server-side timeout,
+    /// which denies the call.
+    #[serde(rename = "tool_approval_request")]
+    ToolApprovalRequest {
+        /// Unique request ID for matching the response
+        request_id: String,
+        /// Session whose turn is blocked on this approval
+        session_id: String,
+        /// Tool call ID this approval is associated with
+        tool_call_id: String,
+        /// Name of the tool asking for approval
+        tool_name: String,
+        /// Human-readable description of what will run
+        description: String,
     },
 }
 

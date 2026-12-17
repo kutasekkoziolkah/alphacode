@@ -339,6 +339,11 @@ pub struct Agent {
     todo_state_history: Vec<(usize, crate::todo::SessionTodoState)>,
     /// Channel for tools to request stdin input from the user
     stdin_request_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::tool::StdinInputRequest>>,
+    /// Channel for asking the connected client to approve tool calls.
+    /// Only set when the client opts in via `set_tool_approval`; while
+    /// present, every non-read-only tool call waits for a client decision.
+    tool_approval_request_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::tool::ToolApprovalInputRequest>>,
     /// Canonical reducer-backed view of runtime provider/model selection.
     provider_runtime_state: ProviderRuntimeState,
     /// When true, this session is an inline swarm worker: stream a throttled
@@ -411,6 +416,7 @@ impl Agent {
             rewind_undo_snapshot: None,
             todo_state_history: Vec::new(),
             stdin_request_tx: None,
+            tool_approval_request_tx: None,
             provider_runtime_state: ProviderRuntimeState::observed(initial_provider_model),
             inline_output_tap: false,
             inline_tail: inline_tail::InlineTailBuffer::default(),

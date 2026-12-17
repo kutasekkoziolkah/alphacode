@@ -2,8 +2,8 @@ use super::available_models_dedup::available_models_dedup_key;
 use super::client_actions::{
     AgentTaskContext, NotifySessionContext, handle_agent_task, handle_compact, handle_input_shell,
     handle_notify_session, handle_rename_session, handle_run_subagent, handle_set_feature,
-    handle_set_subagent_model, handle_split, handle_stdin_response, handle_transfer,
-    handle_trigger_memory_extraction,
+    handle_set_subagent_model, handle_set_tool_approval, handle_split, handle_stdin_response,
+    handle_tool_approval_response, handle_transfer, handle_trigger_memory_extraction,
 };
 use super::client_comm::{
     handle_comm_channel_members, handle_comm_list, handle_comm_list_channels, handle_comm_message,
@@ -818,6 +818,15 @@ pub(super) async fn handle_client(
         })
     };
 
+    // Tool-approval forwarding: inactive until the client opts in with
+    // `set_tool_approval` (handled in requests::dispatch). When active, the
+    // agent's approval channel feeds this forwarder, which emits
+    // ToolApprovalRequest events and parks the decision senders until the
+    // client answers with ToolApprovalResponse.
+    let approval_responses: Arc<
+        Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+    > = Arc::new(Mutex::new(HashMap::new()));
+
     // Do not drain global bus traffic until the client has completed its first
     // subscribe. Under heavy swarm file-activity load, ignored bus frames can
     // otherwise monopolize the select loop before the initial subscribe/read.
@@ -1234,6 +1243,7 @@ pub(super) async fn handle_client(
             request,
             &mut requests::DispatchContext {
                 agent: &mut agent,
+                approval_responses: &approval_responses,
                 await_members_runtime: &await_members_runtime,
                 channel_subscriptions: &channel_subscriptions,
                 channel_subscriptions_by_session: &channel_subscriptions_by_session,

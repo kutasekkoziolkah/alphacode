@@ -55,6 +55,21 @@ pub struct StdinInputRequest {
     pub response_tx: tokio::sync::oneshot::Sender<String>,
 }
 
+/// A request for the client's approval before executing a tool call.
+///
+/// Mirrors [`StdinInputRequest`]: the agent turn loop sends one of these
+/// over the connection's approval channel, the server forwards it to the
+/// client as a `tool_approval_request` event, and the client's decision
+/// comes back through the oneshot sender.
+pub struct ToolApprovalInputRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub description: String,
+    pub response_tx: tokio::sync::oneshot::Sender<bool>,
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub session_id: String,

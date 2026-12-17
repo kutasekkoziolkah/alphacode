@@ -831,6 +831,16 @@ impl Agent {
         self.stdin_request_tx = Some(tx);
     }
 
+    /// Set (or clear, with `None`) the channel used to ask the connected
+    /// client for tool approval. Set only after the client opts in with
+    /// `set_tool_approval`; cleared again when it opts out or disconnects.
+    pub fn set_tool_approval_request_tx(
+        &mut self,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<crate::tool::ToolApprovalInputRequest>>,
+    ) {
+        self.tool_approval_request_tx = tx;
+    }
+
     pub(super) async fn tool_definitions(&mut self) -> Arc<Vec<ToolDefinition>> {
         if self.session.is_canary {
             self.registry.register_selfdev_tools().await;

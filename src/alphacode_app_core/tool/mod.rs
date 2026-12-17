@@ -121,7 +121,8 @@ use tokio::sync::RwLock;
 
 pub(crate) use crate::alphacode_tool_core::intent_schema_property;
 pub use crate::alphacode_tool_core::{
-    StdinInputRequest, Tool, ToolContext, ToolExecutionClass, ToolExecutionMode,
+    StdinInputRequest, Tool, ToolApprovalInputRequest, ToolContext, ToolExecutionClass,
+    ToolExecutionMode,
 };
 pub use crate::alphacode_tool_types::{ToolImage, ToolOutput};
 pub(crate) use session_search::spawn_recent_index_warmup;

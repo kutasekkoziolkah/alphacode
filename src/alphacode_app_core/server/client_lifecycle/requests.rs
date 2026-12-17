@@ -3,6 +3,8 @@ use super::*;
 
 pub(super) struct DispatchContext<'a> {
     pub(super) agent: &'a mut Arc<Mutex<Agent>>,
+    pub(super) approval_responses:
+        &'a Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     pub(super) await_members_runtime: &'a AwaitMembersRuntime,
     pub(super) channel_subscriptions: &'a ChannelSubscriptions,
     pub(super) channel_subscriptions_by_session: &'a ChannelSubscriptions,
@@ -103,6 +105,8 @@ pub(super) async fn dispatch(
         | Request::TriggerMemoryExtraction { .. }
         | Request::AgentRegister { .. }
         | Request::StdinResponse { .. }
+        | Request::SetToolApproval { .. }
+        | Request::ToolApprovalResponse { .. }
         | Request::AgentTask { .. }
         | Request::AgentCapabilities { .. }
         | Request::AgentContext { .. }
