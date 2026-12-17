@@ -823,9 +823,8 @@ pub(super) async fn handle_client(
     // agent's approval channel feeds this forwarder, which emits
     // ToolApprovalRequest events and parks the decision senders until the
     // client answers with ToolApprovalResponse.
-    let approval_responses: Arc<
-        Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
-    > = Arc::new(Mutex::new(HashMap::new()));
+    let approval_responses: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     // Do not drain global bus traffic until the client has completed its first
     // subscribe. Under heavy swarm file-activity load, ignored bus frames can

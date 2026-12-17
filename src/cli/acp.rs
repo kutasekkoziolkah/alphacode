@@ -157,8 +157,7 @@ struct AcpRuntime {
     sessions: Arc<Mutex<HashMap<String, Arc<DaemonSession>>>>,
     /// Pending agent→client JSON-RPC requests, keyed by request id. The
     /// stdin loop resolves them when the client answers.
-    pending_client_requests:
-        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>,
+    pending_client_requests: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>,
     next_client_request_id: Arc<AtomicU64>,
     profile: AcpProfile,
     provider_choice: ProviderChoice,
@@ -736,7 +735,11 @@ impl AcpRuntime {
     /// Resolve a pending agent→client request when the client answers it.
     /// Unknown ids are ignored (stale or duplicate responses).
     async fn resolve_client_request(&self, id: Value, message: &JsonRpcMessage) -> Result<()> {
-        let sender = self.pending_client_requests.lock().await.remove(&id_key(&id));
+        let sender = self
+            .pending_client_requests
+            .lock()
+            .await
+            .remove(&id_key(&id));
         if let Some(sender) = sender {
             let _ = sender.send(message.raw.clone());
         }
@@ -751,7 +754,10 @@ impl AcpRuntime {
         let id = Value::String(format!("acp-{n}"));
         let key = id_key(&id);
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.pending_client_requests.lock().await.insert(key.clone(), sender);
+        self.pending_client_requests
+            .lock()
+            .await
+            .insert(key.clone(), sender);
 
         if let Err(err) = self
             .write_value(json!({
@@ -773,7 +779,10 @@ impl AcpRuntime {
             }
             Err(_) => {
                 self.pending_client_requests.lock().await.remove(&key);
-                anyhow::bail!("client request '{method}' timed out after {:?}", CLIENT_REQUEST_TIMEOUT);
+                anyhow::bail!(
+                    "client request '{method}' timed out after {:?}",
+                    CLIENT_REQUEST_TIMEOUT
+                );
             }
         };
         if let Some(error) = response.get("error") {
@@ -878,10 +887,7 @@ async fn wait_for_done(session: &DaemonSession, request_id: u64) -> Result<()> {
 async fn enable_tool_approval(session: &DaemonSession) -> Result<()> {
     let id = session.next_id();
     if let Err(err) = session
-        .send(&Request::SetToolApproval {
-            id,
-            enabled: true,
-        })
+        .send(&Request::SetToolApproval { id, enabled: true })
         .await
     {
         crate::logging::error(&format!("[acp] failed to enable tool approval: {err:#}"));
@@ -1063,11 +1069,7 @@ fn parse_json_object(input: &str) -> Option<Value> {
 /// `{"outcome":"cancelled"}`. Option ids starting with `allow` permit the
 /// call; everything else (reject, cancel, malformed) denies it.
 fn permission_response_allows(result: &Value) -> bool {
-    if result
-        .pointer("/outcome/outcome")
-        .and_then(Value::as_str)
-        != Some("selected")
-    {
+    if result.pointer("/outcome/outcome").and_then(Value::as_str) != Some("selected") {
         return false;
     }
     result
@@ -1389,8 +1391,7 @@ mod tests {
     fn permission_response_maps_selected_allow_option_to_allow() {
         let allow = json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}});
         assert!(permission_response_allows(&allow));
-        let allow_always =
-            json!({"outcome": {"outcome": "selected", "optionId": "allow_always"}});
+        let allow_always = json!({"outcome": {"outcome": "selected", "optionId": "allow_always"}});
         assert!(permission_response_allows(&allow_always));
     }
 
@@ -1401,7 +1402,9 @@ mod tests {
         let cancelled = json!({"outcome": {"outcome": "cancelled"}});
         assert!(!permission_response_allows(&cancelled));
         assert!(!permission_response_allows(&json!({})));
-        assert!(!permission_response_allows(&json!({"outcome": {"outcome": "selected"}})));
+        assert!(!permission_response_allows(
+            &json!({"outcome": {"outcome": "selected"}})
+        ));
     }
 
     #[test]

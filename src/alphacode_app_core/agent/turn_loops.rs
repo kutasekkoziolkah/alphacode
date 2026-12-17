@@ -1391,8 +1391,7 @@ impl Agent {
             && self.registry.execution_class_ref(&tc.name, &tc.input).await
                 != ToolExecutionClass::ReadOnly
         {
-            let approved =
-                request_tool_approval(&approval_tx, &self.session.id, tc).await;
+            let approved = request_tool_approval(&approval_tx, &self.session.id, tc).await;
             if !approved {
                 return self
                     .record_tool_result(ToolResultRecording {
